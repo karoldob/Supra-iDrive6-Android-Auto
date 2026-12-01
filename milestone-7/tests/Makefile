@@ -56,6 +56,9 @@ SRC_test_car_vehicle       := src/car/vehicle.cpp src/most/client.cpp tests/fake
 SRC_test_ccs_config        :=
 SRC_test_ccs_decoder       :=
 SRC_test_ccs_input         := src/car/ccs_input.cpp src/most/client.cpp tests/fake_dsi_client.cpp
+SRC_test_ccs_touchpad      :=
+SRC_test_ccs_touchpad_control := src/most/client.cpp tests/fake_dsi_client.cpp
+SRC_test_aa_input_msg      :=
 SRC_test_tile_process      :=
 SRC_test_favourite_preview :=
 SRC_test_favourite_strip   :=
@@ -115,6 +118,7 @@ SRC_test_session_bye       := src/aa_session.cpp src/audio/audio_acks.cpp src/cr
 SRC_test_session_owner     :=
 SRC_test_spp_rereg         :=
 SRC_test_session_sensors   := src/audio/audio_acks.cpp src/crash_handler.cpp src/sdr_builder.cpp
+SRC_test_session_touchpad  := src/audio/audio_acks.cpp src/crash_handler.cpp src/sdr_builder.cpp
 SRC_test_session_rx_timeout := src/audio/audio_acks.cpp src/crash_handler.cpp src/sdr_builder.cpp
 SRC_test_touch             := src/touch_probe.cpp
 SRC_test_touch_frame       :=
@@ -185,6 +189,7 @@ $(foreach t,$(TESTS),$(eval $(call TEST_RULES,$(t))))
 # dependencies: without this line, a change to the session would not rebuild it.
 $(OUT)/test_session_sensors: $(ROOT)/src/aa_session.cpp $(ROOT)/src/aa_session.hpp $(ROOT)/src/aa_sensor_msg.hpp $(ROOT)/src/aa_proto.hpp stub_cryptor.hpp
 $(OUT)/test_session_rx_timeout: $(ROOT)/src/aa_session.cpp $(ROOT)/src/aa_session.hpp $(ROOT)/src/aa_sensor_msg.hpp $(ROOT)/src/aa_proto.hpp stub_cryptor.hpp
+$(OUT)/test_session_touchpad: $(ROOT)/src/aa_session.cpp $(ROOT)/src/aa_session.hpp $(ROOT)/src/aa_input_msg.hpp $(ROOT)/src/aa_proto.hpp stub_cryptor.hpp
 
 # Frames are not really encrypted in this one, so it can script the phone without a TLS handshake.
 $(OUT)/test_session_bye: CXXFLAGS += -include stub_cryptor.hpp
