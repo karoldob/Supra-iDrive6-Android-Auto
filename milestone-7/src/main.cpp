@@ -108,6 +108,7 @@
 #include "aa_keys.hpp"
 #include "car/ccs_config.hpp"
 #include "car/ccs_input.hpp"
+#include "car/ccs_touchpad_control.hpp"
 #include "car/favourite_preview.hpp"
 #include "car/volume_input.hpp"
 #include "car/input_activity.hpp"
@@ -169,6 +170,7 @@ static nbt::ricown::KombiListClient g_kombiList;   // our own now-playing list i
 static bool g_useProfileWheelPolicy = false;
 static nbt::riclist::WheelTurns g_wheelTurns;      // thumb-wheel row from the rotation, when no cluster list is seen (#299)   // the track title in the cluster's track list (Native Functionality Media Controls Restore)
 static nbt::most::Client g_most;             // the one MOST observe client, started once its consumers have attached
+static nbt::car::CcsTouchpad g_touchpad;     // i3 controller touch surface as the phone's touchpad: a consumer of g_most
 static nbt::car::CcsInput g_ccs;             // iDrive controller and voice button: a consumer of g_most
 static nbt::car::VolumeInput g_carVolume;    // the car's master volume for the overlay: a consumer of g_most
 static nbt::car::InputActivity g_carInput;   // any car control the driver touched: a consumer of g_most
@@ -1916,6 +1918,11 @@ static void syncVolOsdSurface(nbt::VideoManager& vm) {
            want ? "added on top of 1280 in" : "taken out of", now ? "" : " (picture hidden: applied when it is shown)");
 }
 
+// MOST thread. Not gated on g_inputToPhone: the release when Android Auto is left must reach the phone.
+static void onTouchpadEvent(const nbt::TouchEventOut& ev, void* user) {
+    static_cast<nbt::AASession*>(user)->postTouchpadEvent(ev);
+}
+
 static void onTouchEvent(const nbt::TouchEventOut& ev, void* user) {
     if (!g_inputToPhone) return;   // iDrive owns the screen (driver exited AA or reverse camera)
     static_cast<nbt::AASession*>(user)->postTouchEvent(ev);
@@ -2798,6 +2805,11 @@ int main(int argc, char* argv[]) {
     if ((nbt::envFlag("NBT_MOST_LOG") == 1 || ccsLogCompat) && !g_mostTrace.attach(g_most))
         printf("[Main] NBT_MOST_LOG: could not attach to the MOST client.\n");
     g_most.setRawLog(getenv("NBT_KNOB_RAW") != NULL);
+    const bool touchpadI01 = car.model.compare(0, 11, "I01-NBTEvo-") == 0;
+    if (touchpadI01) {
+        nbt::setTouchPadAbsolute(true);
+        if (!g_touchpad.attach(g_most, &onTouchpadEvent, &g_session)) puts("[Touchpad] could not attach to MOST");
+    }
     if (!g_most.start("NBTAAD_MOST"))
         printf("[Main] MOST unavailable: continuing Android Auto without MOST features.\n");
 
@@ -3154,6 +3166,9 @@ int main(int argc, char* argv[]) {
         } else if (want && previewGeometryChanged) {
             video.refreshFavouritePreview();
         }
+        if (touchpadI01)
+            g_touchpad.step(g_running && g_inputToPhone && overlay_on && !favouritePeek &&
+                            nbt::flagSet(nbt::car::kTouchpadFlag), monoMs());
         if (previewGeometryChanged) {
             // Publish the completed composition now, not on the following 250 ms tick.
             writeUiState(act ? "connected" : ui_state, g_inputToPhone ? 1 : 0, g_favouritePeek != 0);
@@ -3208,6 +3223,7 @@ int main(int argc, char* argv[]) {
     // Every step is timed: the iDrive app sends SIGTERM 3 s after 'quit' and SIGKILL (no clean-up) 10 s after, and
     // the tester logs (2026-10-29) needed SIGTERM on every Force Stop, so the slow step has to show in the log.
     const double t0 = upSec();
+    g_touchpad.stop();
     printf("[Main] [%9.3f] Shutdown requested, stopping subsystems...\n", t0);
     if (g_favInProc) {
         nbt::favouriteOverlayStop();
