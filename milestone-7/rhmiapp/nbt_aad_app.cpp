@@ -14,6 +14,9 @@
 //   Settings            (hmiAction 80 -> hmiState 14) - the checkboxes (rhmiapp-39: they were rows of hmiState 10
 //                                       before, which kept the menu long); the app refreshes their models on focus
 //   About               (hmiAction 25 -> hmiState 12) - one Richtext text, XML only
+//   Restart iDrive      (raAction 490, Settings page) - reboots the head unit through OnOffDSICommander ecureset;
+//                                       two presses, refused while moving / during a software update
+//                                       (rhmiapp/idrive_reboot.hpp; docs/idrive-reboot.md)
 // When the phone connects after Start, the app sends iDrive back to the main menu (focusEvent 50 -> NativeStateID 1,
 // the way BMW's ActiveSeating leaves its own screen), so stray knob presses under the Android Auto overlay land
 // there and not on Force Stop / Restart. Those two rows are also ignored while the overlay is up.
@@ -51,6 +54,7 @@
 #include <new>
 #include <sys/stat.h>
 #include <spawn.h>
+#include <dirent.h>
 #include <sys/wait.h>
 #include <dlfcn.h>
 #ifndef RTLD_DEFAULT
@@ -67,16 +71,20 @@
 #include "overlay_watch.hpp"
 #include "entry_key.hpp"
 #include "settings_watch.hpp"   // restart after a Settings change (rhmiapp-68)
+#include "idrive_reboot.hpp"    // "Restart iDrive" row: confirmation + guard logic (host-tested)
 #include "../src/favourite_colour.hpp"
 #include "../src/status_hint.hpp"
 #include <vector>
 #ifdef __QNX__
+#include <sys/procfs.h>
+#include <devctl.h>
+#include <limits.h>
 #include <sys/slog.h>
 #include <sys/slogcodes.h>
 #include <string>
 #endif
 
-#define NBT_AAD_APP_VERSION "rhmiapp-102 (" __DATE__ " " __TIME__ ")"
+#define NBT_AAD_APP_VERSION "rhmiapp-105 (" __DATE__ " " __TIME__ ")"
 
 extern char** environ;
 
@@ -219,6 +227,8 @@ const char* const kDaemonLog  = "/dev/null";               // the daemon opens i
 const unsigned    kEntryAction = 2;          // <entryButton action="2"> / <raAction id="2"/> in NbtAad.xml
 const char* const kGearProperty = "driving.gear";   // CDS property (libhmiremoting.so property table)
 const char* const kGearFile    = "/dev/shmem/nbt-aad-gear";
+const char* const kTunerProps[2] = { "entertainment.tuner.statusCurrentSource", "entertainment.tuner.statusMetaInfo" };
+const char* const kTunerFile       = "/dev/shmem/nbt-aad-tuner";
 // Park Distance Control / park assist state (libhmiremoting: CAN ParkingFunctions PDCStatus, published as
 // {"PDCStatus":%d}). It changes when the driver presses the park-assist button as well as in reverse.
 const char* const kPdcProperty = "sensors.PDCStatus";
@@ -243,6 +253,12 @@ const unsigned    kSettingsState  = 14;      // <hmiState id="14" parentId="10">
 const unsigned    kActStart       = 21;      // <raAction id="21"/> row "Start Android Auto"
 const unsigned    kActStop        = 22;      // <raAction id="22"/> row "Force Stop"
 const unsigned    kActRestart     = 23;      // <raAction id="23"/> row "Restart"
+// "Restart iDrive" (raAction 490) on the Settings page: the head unit's own ECU reset, two presses. Ids are in
+// the raAction / textIdModel / component namespaces respectively (they share numbers in NbtAad.xml, so 490-495
+// were checked in each pool separately).
+const unsigned    kActIreboot     = 490;
+const unsigned    kIrebootRowModel = 491;    // textIdModel: 54 idle / 55 "press again" / 56 "restarting"
+const unsigned    kIrebootButton  = 492;
 const unsigned    kStartRowModel  = 31;      // textIdModel of the Start row
 // Status wording (rhmiapp-98): the entry row and the Start row say what nbt-aad is doing. Static text ids, because
 // those rows are textIdModels; the daemon's status token picks which one.
@@ -335,8 +351,9 @@ const unsigned    kVehicleModels[5]  = { 450, 451, 452, 453, 454 };
 const unsigned    kVehicleState      = 18;
 const unsigned    kStatusModel       = 430;
 std::string g_vehicleAtEntry;
-const unsigned    kClusterModels[4]  = { 401, 402, 403, 455 };
-const char* const kClusterValues[4]  = { "j29", "6wa", "6wb", "6wa-f15" };
+const unsigned    kClusterModels[]  = { 401, 402, 403, 455, 483 };
+const char* const kClusterValues[]  = { "j29", "6wa", "6wb", "6wa-f15", "6wa-f30" };
+const int kClusterCount = sizeof(kClusterValues) / sizeof(kClusterValues[0]);
 const unsigned    kAboutText       = 17;
 // "Save logs to USB" checkbox (rhmiapp-10): <checkbox action="26" model="38"> in hmiState 14, flag
 // usblog (nbt::usblog). Off = no log files at all; on = both logs on the first /mnt/umass* stick.
@@ -454,10 +471,16 @@ const char* const kNavPromptMixFlag = "nav-prompt-mix";
 const unsigned    kActBrowserEnt    = 486;
 const unsigned    kBrowserEntModel  = 487;
 const char* const kBrowserEntFlag   = "no-browser-ent";
-// "iDrive touchpad (i3, beta)", unticked by default: <checkbox action="490" id="493" model="491" textModel="492">.
-// i3 only: the controller's touch surface as the phone's touchpad (src/car/ccs_touchpad_control.hpp), read live.
-const unsigned    kActTouchpad      = 490;
-const unsigned    kTouchpadModel    = 491;
+// "Show iDrive radio in Android Auto", off by default: <checkbox action="496" id="499" model="497" textModel="498">.
+// Ticked = the flag file exists = nbt-aad advertises car local media (channel 18) and the iDrive radio (DAB and FM)
+// shows in the Android Auto media tile (src/radio/radio_tile_config.hpp radioTileEnabled(), read once when the daemon
+// starts, so leaving Settings restarts it). NBT_RADIO_TILE in nbt-aad.env wins either way.
+const unsigned    kActRadioTile    = 496;
+const unsigned    kRadioTileModel  = 497;
+const char* const kRadioTileFlag   = "radio-tile";
+// "iDrive touchpad (i3, beta)", off by default.
+const unsigned    kActTouchpad      = 500;
+const unsigned    kTouchpadModel    = 501;
 const char* const kTouchpadFlag     = "idrive-touchpad";
 const unsigned    kActNoLog         = 173;   // "Disable logging (performance test)" checkbox
 const unsigned    kNoLogModel       = 175;   // raBoolModel
@@ -537,7 +560,11 @@ bool appLogPath(char* out, size_t n) {
         char stick[128];
         if (nbt::usblog::enabled() && nbt::usblog::findStick(stick, sizeof(stick))) {
             if (!g_appLogRotated) {                       // size check once per HMI run
-                nbt::usblog::logPath(g_appLogPath, sizeof(g_appLogPath), stick, nbt::usblog::kAppName);
+                char keep[16];
+                nbt::usblog::logPath(g_appLogPath, sizeof(g_appLogPath), stick, nbt::usblog::kAppName,
+                                     nbt::usblog::kMaxBytes,
+                                     nbt::usblog::keepCount(envFileText("NBT_USB_LOG_KEEP", keep, sizeof(keep))
+                                                                ? keep : NULL));
                 g_appLogRotated = true;
             } else {
                 snprintf(g_appLogPath, sizeof(g_appLogPath), "%s/%s", stick, nbt::usblog::kAppName);
@@ -636,6 +663,76 @@ bool fileExists(const char* p) {
 // ---- launching the daemon (same as plugin/nbt_aad_plugin.cpp) ---------------------------------------------------
 time_t g_lastLaunch = 0;
 
+struct DaemonIdentity { pid_t pid; uint64_t started; };
+DaemonIdentity g_launchedDaemon = { 0, 0 };
+DaemonIdentity g_stoppingDaemon = { 0, 0 };
+
+bool sameDaemonIdentity(const DaemonIdentity& a, const DaemonIdentity& b) {
+    return a.pid > 1 && a.started != 0 && a.pid == b.pid && a.started == b.started;
+}
+
+bool daemonExecutablePath(const char* kernelPath, char* path, size_t size) {
+    if (!kernelPath || !kernelPath[0] || !path || size < 2) return false;
+    // QNX MAPDEBUG_BASE returns a kernel-root-relative name, not a name relative to HmiMain3D's cwd.
+    int n = snprintf(path, size, "%s%s", kernelPath[0] == '/' ? "" : "/", kernelPath);
+    return n > 0 && (size_t)n < size;
+}
+
+enum DaemonIdentityResult { IDENTITY_UNAVAILABLE, IDENTITY_VERIFIED, IDENTITY_OTHER };
+
+// procfs/maps can disappear before kill(pid, 0) observes exit. Only positive identity evidence means "other".
+DaemonIdentityResult queryDaemonIdentity(int pid, DaemonIdentity& out, const DaemonIdentity* captured = NULL) {
+    out.pid = 0;
+    out.started = 0;
+    if (pid <= 1) return IDENTITY_UNAVAILABLE;
+#ifdef __QNX__
+    char path[48];
+    snprintf(path, sizeof(path), "/proc/%d/as", pid);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return IDENTITY_UNAVAILABLE;
+    procfs_info info;
+    struct { procfs_debuginfo info; char path[PATH_MAX]; } map;
+    memset(&info, 0, sizeof(info));
+    memset(&map, 0, sizeof(map));
+    bool infoOk = devctl(fd, DCMD_PROC_INFO, &info, sizeof(info), 0) == EOK;
+    if (!infoOk || !info.start_time) { close(fd); return IDENTITY_UNAVAILABLE; }
+    out.pid = info.pid;
+    out.started = info.start_time;
+    if (info.pid != pid || (captured && !sameDaemonIdentity(*captured, out))) {
+        close(fd);
+        return IDENTITY_OTHER;
+    }
+    bool mapOk = devctl(fd, DCMD_PROC_MAPDEBUG_BASE, &map, sizeof(map), 0) == EOK;
+    close(fd);
+    struct stat expected, actual;
+    char executable[PATH_MAX + 1];
+    if (!mapOk || !map.info.path[0] ||
+        !daemonExecutablePath(map.info.path, executable, sizeof(executable)) ||
+        stat(nbt::daemonPath(), &expected) != 0 || stat(executable, &actual) != 0) return IDENTITY_UNAVAILABLE;
+    if (expected.st_dev != actual.st_dev || expected.st_ino != actual.st_ino) return IDENTITY_OTHER;
+    return IDENTITY_VERIFIED;
+#else
+    (void)captured;
+    return IDENTITY_UNAVAILABLE;
+#endif
+}
+
+// A state-file PID, or a PID retained from spawn(), is not enough to signal a process after PID reuse.
+bool readDaemonIdentity(int pid, DaemonIdentity& out) {
+    return queryDaemonIdentity(pid, out) == IDENTITY_VERIFIED;
+}
+
+bool pidAlive(int pid);
+
+bool launchedDaemonAlive(DaemonIdentity& out) {
+    DaemonIdentityResult identity = queryDaemonIdentity((int)g_launchedDaemon.pid, out, &g_launchedDaemon);
+    if (identity == IDENTITY_VERIFIED) return true;
+    if (identity == IDENTITY_UNAVAILABLE && pidAlive((int)g_launchedDaemon.pid)) return false;
+    g_launchedDaemon.pid = 0;
+    g_launchedDaemon.started = 0;
+    return false;
+}
+
 pid_t launchDaemon() {
     time_t now = time(NULL);
     if (g_lastLaunch && now - g_lastLaunch < 3) { alog("launch ignored (pressed again within 3 s)"); return -1; }
@@ -701,8 +798,11 @@ pid_t launchDaemon() {
     close(in);
     close(out);
     if (pid < 0) alog("launch: spawn %s failed (errno %d)", nbt::daemonPath(), e);
-    else alog("launch: started %s pid %d (%d env overrides, output -> %s)", nbt::daemonPath(), (int)pid, nb,
-              kDaemonLog);
+    else {
+        if (!readDaemonIdentity((int)pid, g_launchedDaemon))
+            alog("launch: cannot verify spawned pid %d; state/control port must identify it", (int)pid);
+        alog("launch: started %s pid %d (%d env overrides, output -> %s)", nbt::daemonPath(), (int)pid, nb, kDaemonLog);
+    }
     return pid;
 }
 
@@ -808,6 +908,35 @@ bool onPdcChanged(void* /*app*/, const bmw::BasicString<unsigned short>& value) 
         snprintf(msg, sizeof(msg), "pdc %d", pdc);
         sendToDaemon(msg);
     }
+    return true;
+}
+
+nbt::CdsTunerMerge g_tunerMerge;
+std::string g_tunerSent;
+
+void publishTuner() {
+    if (!g_tunerMerge.hasSource()) return;
+    nbt::CdsTuner t = g_tunerMerge.current();
+    std::string record = nbt::cdsTunerRecord(t);
+    if (record == g_tunerSent) return;
+    g_tunerSent = record;
+    alog("CDS tuner -> src %s play %s sid %u station '%s' title '%s' artist '%s'",
+         t.src.empty() ? "-" : t.src.c_str(), t.play.empty() ? "-" : t.play.c_str(), (unsigned)t.sid,
+         t.station.c_str(), t.title.c_str(), t.artist.c_str());
+    FILE* f = fopen(kTunerFile, "w");
+    if (f) { fputs(record.c_str(), f); fclose(f); }
+    sendToDaemon(record.c_str());
+}
+
+bool onTunerSource(void* /*app*/, const bmw::BasicString<unsigned short>& value) {
+    nbt::cdsTunerSource(g_tunerMerge, nbt::cdsUtf8(value.raw()).c_str());
+    publishTuner();
+    return true;
+}
+
+bool onTunerMeta(void* /*app*/, const bmw::BasicString<unsigned short>& value) {
+    nbt::cdsTunerMeta(g_tunerMerge, nbt::cdsUtf8(value.raw()).c_str());
+    publishTuner();
     return true;
 }
 
@@ -1012,6 +1141,14 @@ void runnableRun(void* /*self*/) {
             alog("CDS handler for %s registered", kCallProps[i]);
         }
     }
+    for (int i = 0; i < 2; ++i) {
+        bmw::BasicString<char> prop(kTunerProps[i]);
+        bmw::CdsDelegate d;
+        d.object = g_runApp;
+        d.stub = i == 0 ? &onTunerSource : &onTunerMeta;
+        g_runApp->cdsAddPropertyChangedEventHandler(prop, 0, d);
+        alog("CDS handler for %s registered", kTunerProps[i]);
+    }
 }
 
 void subscribeGear(bmw::PluginApp* app) {
@@ -1044,6 +1181,7 @@ struct DaemonState {
                         // 4 = same, another car control in the last 3 s; 5 = same, only the knob turned / pushed (v1.9.19+)
     bool favouritePeek; // optional fourth field: temporarily reveal the native favourite preview
     uint32_t srcBuildMs; // optional sixth field (v1.9.124+): nbt-aad's last audio source build, nowMs() clock; 0 = none
+    DaemonIdentity identity; // verified executable + kernel start time, never inferred from the UDP port
 };
 
 bool pidAlive(int pid) {
@@ -1097,7 +1235,25 @@ bool controlPortBusy(bool wait = false) {
     return s_pongMs && (uint32_t)(nowMs() - s_pongMs) < 3000u;
 }
 
-// pid > 0: running with a known pid. pid == -1: running (control port taken) but no usable state file.
+// Is anything bound to the daemon's control port right now? Non-blocking and side-effect free: nbt-aad binds
+// 127.0.0.1:52790 (without SO_REUSEADDR) in ctlClaimOrForward() before it touches the screen, so a bind that
+// succeeds here means no daemon holds the port. The probe socket is closed immediately and never receives, so it
+// cannot take a pong away from a running daemon. Only an explicit EADDRINUSE counts as "taken"; any other error
+// says nothing about the daemon, so it must not be read as an exit (#401 review F2).
+bool controlPortBound() {
+    int fd = socket(AF_INET, SOCK_DGRAM, 0);
+    if (fd < 0) return true;                             // cannot tell: assume alive
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(kDaemonCtlPort);
+    a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    bool taken = bind(fd, (struct sockaddr*)&a, sizeof(a)) != 0 && errno == EADDRINUSE;
+    close(fd);
+    return taken;
+}
+
+// pid > 0: verified daemon. pid == -1: alive/control-port busy, but identity cannot currently authorize signals.
 // fresh = true: wait up to 200 ms for the control-port answer (driver actions only; see controlPortBusy).
 DaemonState readDaemonState(bool fresh = false) {
     DaemonState d;
@@ -1106,6 +1262,8 @@ DaemonState readDaemonState(bool fresh = false) {
     d.overlay = 0;
     d.favouritePeek = false;
     d.srcBuildMs = 0;
+    d.identity.pid = 0;
+    d.identity.started = 0;
     FILE* f = fopen(kStateFile, "r");
     if (f) {
         char st[24] = "";
@@ -1113,7 +1271,7 @@ DaemonState readDaemonState(bool fresh = false) {
         unsigned mask = 0, srcBuild = 0;
         int n = fscanf(f, "%23s %d %d %d %u %u", st, &pid, &ov, &favourite, &mask, &srcBuild);
         fclose(f);
-        if (n >= 2 && pidAlive(pid)) {
+        if (n >= 2 && readDaemonIdentity(pid, d.identity)) {
             strcpy(d.state, st);
             d.pid = pid;
             d.overlay = (n >= 3) ? ov : 0;
@@ -1121,6 +1279,18 @@ DaemonState readDaemonState(bool fresh = false) {
             d.srcBuildMs = n >= 6 ? (uint32_t)srcBuild : 0u;
             return d;
         }
+    }
+    if (launchedDaemonAlive(d.identity)) {
+        strcpy(d.state, "starting");
+        d.pid = (int)d.identity.pid;
+        return d;
+    }
+    if (g_launchedDaemon.pid > 1) {                     // alive spawn, temporarily unreadable: do not launch a duplicate
+        strcpy(d.state, "starting");
+        d.pid = -1;
+        d.identity.pid = 0;
+        d.identity.started = 0;
+        return d;
     }
     if (controlPortBusy(fresh)) {
         static bool s_logged = false;
@@ -1150,6 +1320,9 @@ pid_t g_stopPid = 0;
 time_t g_stopTime = 0;
 int g_stopStage = 0;           // 0 quit sent, 1 SIGTERM sent, 2 SIGKILL sent
 bool g_restartAfterStop = false;
+// Unverified pid (g_stopPid < 0): exit has to be proven by the control port instead of by pidAlive().
+bool g_stopSawPort = false;    // the daemon held UDP 52790 during this stop (so "port free" really means gone)
+time_t g_stopSilentSince = 0;  // first poll that saw the port free; 0 = it answered on the last poll
 
 // Where to go once connected: NBT_MENU_RETURN in nbt-aad.env = home (default) | media | off.
 unsigned menuReturnEvent() {
@@ -1706,9 +1879,12 @@ void beginStop(bool restart) {
         if (restart) { g_lastLaunch = 0; startDaemonOrShow(); }
         return;
     }
-    g_stopPid = (pid_t)d.pid;                            // -1: pid unknown, watch the control port instead
+    g_stopPid = (pid_t)d.pid;                            // -1: UDP quit only, never infer exit from a missing pong
+    g_stoppingDaemon = d.identity;
     g_stopTime = time(NULL);
     g_stopStage = 0;
+    g_stopSawPort = false;
+    g_stopSilentSince = 0;
     g_wantHome = false;
     g_entryStart = false;
     sendToDaemon("quit");
@@ -1798,30 +1974,81 @@ void recoverScreenIfUnclean() {
     unlink(kStateFile);
 }
 
+// The daemon is gone: restore the screen if it could not, then run at most one queued Restart.
+void finishStopAndMaybeRestart() {
+    recoverScreenIfUnclean();                            // SIGKILL stage: the daemon could not clean up
+    if (g_restartAfterStop) {
+        g_restartAfterStop = false;
+        g_lastLaunch = 0;
+        alog("restart: starting nbt-aad again");
+        startDaemonOrShow();
+    }
+}
+
 // Stop / restart progress, called from the status poll (1 s).
 void serviceStop() {
     if (!g_stopPid) return;
-    bool gone = g_stopPid > 0 ? !pidAlive((int)g_stopPid) : !controlPortBusy();
-    if (g_stopPid < 0 && !gone && time(NULL) - g_stopTime >= 3) {
+    if (g_stopPid < 0) {
         DaemonState d = readDaemonState();               // a state file may have appeared: escalate by pid then
-        if (d.pid > 0) g_stopPid = (pid_t)d.pid;
+        if (d.pid > 0) { g_stopPid = (pid_t)d.pid; g_stoppingDaemon = d.identity; }
+    }
+    long waited = (long)(time(NULL) - g_stopTime);
+    if (g_stopPid < 0) {                                 // no verified pid: 'quit' is all we can do
+        // A Restart must not be dropped just because the state file's pid never verified (#401 review F2:
+        // a daemon started from another path/binary, or a replaced state file). Nothing may be signalled without
+        // identity, so exit is proven by the control port instead: every nbt-aad claims UDP 52790 before it can do
+        // anything, and once this stop has seen the port live, a port that is free and silent for two polls is a
+        // real exit, not a lost pong. All checks are non-blocking (socket ops only), so this stays inside the 1 s
+        // status poll on iDrive's shared plugin thread - never a sleep or a wait here (#370).
+        bool portUp = controlPortBound() || controlPortBusy(false);
+        if (portUp) {
+            g_stopSawPort = true;
+            g_stopSilentSince = 0;
+        } else if (g_stopSawPort && waited >= 3) {       // 3 s: the daemon may still be claiming the port
+            if (!g_stopSilentSince) g_stopSilentSince = time(NULL);
+            else if (time(NULL) - g_stopSilentSince >= 2) {   // outlasts controlPortBusy()'s 3 s pong window
+                alog("nbt-aad pid unknown: control port %u free and silent %ld s after 'quit': treating it as exited",
+                     (unsigned)kDaemonCtlPort, waited);
+                g_stopPid = 0;
+                g_stopSawPort = false;
+                g_stopSilentSince = 0;
+                finishStopAndMaybeRestart();
+                return;
+            }
+        }
+        if (waited >= 10) {                              // still bound/answering (or never seen): unconfirmed
+            alog("nbt-aad pid unknown 10 s after 'quit': exit unconfirmed, no signal or restart");
+            g_stopPid = 0;
+            g_restartAfterStop = false;
+        }
+        return;
+    }
+    bool gone = !pidAlive((int)g_stopPid);
+    if (!gone) {
+        DaemonIdentity current;
+        DaemonIdentityResult identity = queryDaemonIdentity((int)g_stopPid, current, &g_stoppingDaemon);
+        if (identity == IDENTITY_OTHER) {
+            alog("stop target pid %d is no longer the verified daemon; no signal or restart", (int)g_stopPid);
+            g_stopPid = 0;
+            g_restartAfterStop = false;
+            return;
+        }
+        if (identity == IDENTITY_UNAVAILABLE) {
+            gone = !pidAlive((int)g_stopPid);             // exit may have happened between kill(0) and procfs reads
+            if (!gone) {
+                if (time(NULL) - g_stopTime >= 12) {
+                    alog("stop target pid %d identity unavailable after 12 s: exit unconfirmed, no signal or restart", (int)g_stopPid);
+                    g_stopPid = 0;
+                    g_restartAfterStop = false;
+                }
+                return;                                // wait for verified exit; never escalate an unavailable identity
+            }
+        }
     }
     if (gone) {
         alog("nbt-aad (pid %d) has exited", (int)g_stopPid);
         g_stopPid = 0;
-        recoverScreenIfUnclean();                        // SIGKILL stage: the daemon could not clean up
-        unlink(kStateFile);
-        if (g_restartAfterStop) {
-            g_restartAfterStop = false;
-            g_lastLaunch = 0;
-            alog("restart: starting nbt-aad again");
-            startDaemonOrShow();
-        }
-        return;
-    }
-    long waited = (long)(time(NULL) - g_stopTime);
-    if (g_stopPid < 0) {                                 // no pid: 'quit' is all we can do
-        if (waited >= 10) { alog("nbt-aad (pid unknown) still running 10 s after 'quit': giving up"); g_stopPid = 0; g_restartAfterStop = false; }
+        finishStopAndMaybeRestart();
         return;
     }
     if (g_stopStage == 0 && waited >= 3) {
@@ -1840,6 +2067,7 @@ void serviceStop() {
         g_restartAfterStop = false;
     }
 }
+
 
 // ---- connecting animation ------------------------------------------------------------------------------------------
 GearRunnable g_spinRunnable;
@@ -1923,13 +2151,13 @@ void writeClusterChoice(const char* value) {
 int clusterChoice() {
     char v[24];
     if (!nbt::flagText(kClusterFlag, v, sizeof(v))) return -1;
-    for (int i = 0; i < 4; ++i) if (!strcmp(v, kClusterValues[i])) return i;
+    for (int i = 0; i < kClusterCount; ++i) if (!strcmp(v, kClusterValues[i])) return i;
     return -1;
 }
 
 void showClusterType(bmw::PluginApp* app) {
     const int sel = clusterChoice();
-    for (int i = 0; i < 4; ++i) app->updateModel(kClusterModels[i], i == sel);
+    for (int i = 0; i < kClusterCount; ++i) app->updateModel(kClusterModels[i], i == sel);
     alog("settings: HUD profile %s", sel < 0 ? "(unset: NBT_CLUSTER or j29)" : kClusterValues[sel]);
 }
 
@@ -1943,6 +2171,7 @@ bool onCluster6wa(void*, const bmw::Parcel&) { return onClusterPick(1); }
 bool onCluster6wb(void*, const bmw::Parcel&) { return onClusterPick(2); }
 const int kF15Choice = 3;
 bool onCluster6waF15(void*, const bmw::Parcel&) { return onClusterPick(kF15Choice); }
+bool onCluster6waF30(void*, const bmw::Parcel&) { return onClusterPick(4); }
 bool onClusterFocus(void*, const bmw::Parcel& p) {
     bool focused = false;
     p.readBool(focused);
@@ -2342,6 +2571,203 @@ void servicePfOps(bmw::PluginApp* app) {
     }
 }
 
+// ---- "Restart iDrive" row (raAction 490) ---------------------------------------------------------------------------
+// Reboots the head unit through its own OnOff manager: `OnOffDSICommander ecureset` asks
+// PowerStateController.DSYSReset for an ECUReset, which the OnOff component turns into its planned shutdown
+// (persistency flush, ordered stop of HMI/media/nav/connectivity, audio mute) before its V850 resets the unit.
+// Only this head unit is reset (docs/idrive-reboot.md has the strings and the alternatives).
+//
+// Two presses, kConfirmWindowS apart at most (nbt::idrivereboot, host-tested). Then: 'quit' to nbt-aad (the
+// Force Stop path, so its settings files are closed), wait until it is gone, sync(), and spawn the tool with a
+// clean environment (the HMI's LD_PRELOAD breaks non-graphics tools, as it does for pf_aa). The plugin is the
+// right place for it: the daemon has to be gone before the reset, and the row, the confirmation state and the
+// gear all live here. The tool only has to deliver one DSI request, so HmiMain3D going down a moment later is
+// harmless.
+const char* const kIrebootTools[2] = { "/opt/car/bin/OnOffDSICommander", "/opt/core/bin/OnOffDSICommander" };
+const char* const kIrebootOut = "/dev/shmem/nbt-aad-reboot.log";
+void bootGuardReset(const char* why);   // defined below with the guard (an intentional reboot resets it)
+long      g_irebootArmedAt = 0;        // wall clock of the first press (0 = not armed)
+pid_t     g_irebootPid = 0;            // the OnOffDSICommander we started
+int       g_irebootStage = 0;          // 0 idle, 2 tool running, 3 tool finished with an error
+bool      g_irebootWanted = false;     // confirmed: run it as soon as nbt-aad is gone
+uint32_t  g_irebootDoneMs = 0;         // when the row goes back to its label after a failure
+
+void irebootRowText(unsigned text, bool busy) {
+    if (!g_runApp) return;
+    bmw::TextID t(text);
+    g_runApp->updateModel(kIrebootRowModel, t);
+    bmw::Parcel p(busy);
+    g_runApp->setProperty(kIrebootButton, kPropWaiting, p);
+}
+
+// SwdlMaster/SwdlSlave running = a software update owns the unit. An ECU reset in the middle of it aborts the
+// update; the OnOff plan is not meant to run in KISU/SWDL mode. /proc/<pid>/exefile is what the daemon uses too
+// (src/mmr_launch.cpp); a unit without procfs finds nothing and the gear guard alone applies (logged).
+bool updateRunning() {
+    DIR* d = opendir("/proc");
+    if (!d) { alog("reboot iDrive: /proc not readable: update check skipped"); return false; }
+    bool found = false;
+    struct dirent* de;
+    while (!found && (de = readdir(d)) != NULL) {
+        char* end = NULL;
+        long pid = strtol(de->d_name, &end, 10);
+        if (pid <= 0 || !end || *end) continue;
+        char p[48];
+        snprintf(p, sizeof(p), "/proc/%ld/exefile", pid);
+        FILE* f = fopen(p, "r");
+        if (!f) continue;
+        char exe[200] = "";
+        if (fgets(exe, sizeof(exe), f)) {
+            if (strstr(exe, "SwdlMaster") || strstr(exe, "SwdlSlave")) found = true;
+        }
+        fclose(f);
+    }
+    closedir(d);
+    return found;
+}
+
+void irebootSpawnTool() {
+    const char* tool = NULL;
+    for (int i = 0; i < 2 && !tool; ++i)
+        if (access(kIrebootTools[i], X_OK) == 0) tool = kIrebootTools[i];
+    if (!tool) {
+        alog("reboot iDrive: no OnOffDSICommander in /opt/car/bin or /opt/core/bin: not restarting");
+        g_irebootWanted = false;
+        g_irebootStage = 3;
+        g_irebootDoneMs = nowMs() + 10000;
+        irebootRowText(kTxtPfFailed, false);
+        return;
+    }
+    sync();                                       // our settings and logs are on the medium before the unit goes
+    bootGuardReset("restart iDrive");             // an intentional reboot is not a bootloop; same as menu Start
+    char* argv[3];
+    argv[0] = const_cast<char*>(tool);
+    argv[1] = const_cast<char*>("ecureset");
+    argv[2] = NULL;
+    static char envPath[] = "PATH=/bin:/usr/bin:/sbin:/usr/sbin:/opt/sys/bin:/opt/car/bin:/opt/core/bin";
+    static char envLibs[] = "LD_LIBRARY_PATH=/opt/car/lib:/opt/core/lib:/opt/sys/lib:/opt/os/lib:/boot/lib:/lib:/usr/lib";
+    char* envp[96];
+    int ne = 0;
+    envp[ne++] = envPath;
+    envp[ne++] = envLibs;
+    for (char** e = environ; e && *e && ne < 94; ++e) {
+        if (!strncmp(*e, "LD_PRELOAD=", 11) || !strncmp(*e, "PATH=", 5) || !strncmp(*e, "LD_LIBRARY_PATH=", 16)) continue;
+        envp[ne++] = *e;
+    }
+    envp[ne] = NULL;
+    int in = open("/dev/null", O_RDONLY);
+    int out = open(kIrebootOut, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    pid_t pid = -1;
+    if (in >= 0 && out >= 0) {
+        posix_spawn_file_actions_t fa;
+        posix_spawn_file_actions_init(&fa);
+        posix_spawn_file_actions_adddup2(&fa, in, 0);
+        posix_spawn_file_actions_adddup2(&fa, out, 1);
+        posix_spawn_file_actions_adddup2(&fa, out, 2);
+        if (posix_spawn(&pid, tool, &fa, NULL, argv, envp) != 0) pid = -1;
+        posix_spawn_file_actions_destroy(&fa);
+    }
+    int err = errno;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    if (pid <= 0) {
+        alog("reboot iDrive: cannot start %s ecureset (errno %d)", tool, err);
+        g_irebootWanted = false;
+        g_irebootStage = 3;
+        g_irebootDoneMs = nowMs() + 10000;
+        irebootRowText(kTxtPfFailed, false);
+        return;
+    }
+    g_irebootPid = pid;
+    g_irebootStage = 2;
+    alog("reboot iDrive: %s ecureset started (pid %d); nbt-aad stopped first, filesystems synced", tool, (int)pid);
+}
+
+// Status poll: the confirmation window, the step after nbt-aad is gone, and the tool's failure path.
+void serviceIreboot() {
+    const uint32_t now = nowMs();
+    if (g_irebootArmedAt && !g_irebootWanted && g_irebootStage == 0
+        && (long)time(NULL) - g_irebootArmedAt > nbt::idrivereboot::kConfirmWindowS) {
+        g_irebootArmedAt = 0;
+        alog("reboot iDrive: confirmation window expired; the row is back to its label");
+        irebootRowText(54, false);
+    }
+    if (g_irebootWanted && g_irebootStage == 0 && g_stopPid == 0)
+        irebootSpawnTool();
+    if (g_irebootStage == 2 && g_irebootPid > 0 && !pidAlive((int)g_irebootPid)) {
+        // The unit is going down on success, so this is usually reached only on a failure (no DSI connection,
+        // tool refused). Its output is the only place that says why.
+        g_irebootStage = 3;
+        g_irebootDoneMs = now + 10000;
+        alog("reboot iDrive: OnOffDSICommander exited without resetting the unit; its output:");
+        FILE* f = fopen(kIrebootOut, "r");
+        char line[200];
+        int n = 0;
+        while (f && fgets(line, sizeof(line), f) && n < 40) {
+            line[strcspn(line, "\r\n")] = 0;
+            if (line[0]) { alog("OnOffDSICommander: %s", line); ++n; }
+        }
+        if (f) fclose(f);
+        g_irebootPid = 0;
+        g_irebootWanted = false;
+        irebootRowText(kTxtPfFailed, false);
+        return;
+    }
+    if (g_irebootStage == 3 && g_irebootDoneMs && (int32_t)(now - g_irebootDoneMs) >= 0) {
+        g_irebootStage = 0;
+        g_irebootDoneMs = 0;
+        irebootRowText(54, false);
+    }
+}
+
+bool onIrebootRow(void*, const bmw::Parcel&) {
+    alog("menu: Restart iDrive (raAction %u)", kActIreboot);
+    if (g_irebootWanted || g_irebootStage != 0) {
+        alog("reboot iDrive: ignored, a restart is already in progress");
+        return true;
+    }
+    nbt::idrivereboot::Press p;
+    p.armed = g_irebootArmedAt != 0;
+    p.armedAtS = g_irebootArmedAt;
+    p.nowS = (long)time(NULL);
+    p.gear = g_lastGear;
+    p.updateActive = updateRunning();
+    p.busy = g_stopPid != 0;
+    switch (nbt::idrivereboot::decide(p)) {
+    case nbt::idrivereboot::kRefuseBusy:
+        alog("reboot iDrive: refused, a stop/restart is already running");
+        break;
+    case nbt::idrivereboot::kRefuseUpdate:
+        alog("reboot iDrive: refused, a software update is running (SwdlMaster): finish or abort it first");
+        irebootRowText(kTxtPfFailed, false);
+        g_irebootDoneMs = nowMs() + 10000;
+        g_irebootStage = 3;
+        break;
+    case nbt::idrivereboot::kRefuseMoving:
+        g_irebootArmedAt = 0;
+        irebootRowText(kTxtPfFailed, false);
+        g_irebootDoneMs = nowMs() + 10000;
+        g_irebootStage = 3;
+        alog("reboot iDrive: refused, the car is moving (gear %d): stop and select P or N", g_lastGear);
+        break;
+    case nbt::idrivereboot::kArm:
+        g_irebootArmedAt = p.nowS > 0 ? p.nowS : 1;
+        irebootRowText(55, false);
+        alog("reboot iDrive: armed (gear %d); press again within %ld s to restart the head unit",
+             g_lastGear, nbt::idrivereboot::kConfirmWindowS);
+        break;
+    case nbt::idrivereboot::kExecute:
+        g_irebootArmedAt = 0;
+        g_irebootWanted = true;
+        irebootRowText(56, true);
+        alog("reboot iDrive: confirmed (gear %d, no update running): stopping nbt-aad, then OnOffDSICommander ecureset",
+             g_lastGear);
+        beginStop(false);                          // the Force Stop path: 'quit', then SIGTERM/SIGKILL if it hangs
+        break;
+    }
+    return true;
+}
+
 bool onLciMediaToggle(void* /*app*/, const bmw::Parcel& /*args*/) {
     if (pluginNativeAudioActive()) {   // the row is hidden then; nothing a press could change
         alog("settings: \"Native Functionality Media Controls Restore\" press ignored (native audio: always on)");
@@ -2571,6 +2997,20 @@ bool onBrowserEntToggle(void* /*app*/, const bmw::Parcel& /*args*/) {
     return true;
 }
 
+// The radio tile reads its flag once, when nbt-aad starts; leaving Settings restarts it (kSettingsFlags).
+bool g_radioTileShown = false;
+bool radioTileOn() { return nbt::flagSet(kRadioTileFlag); }
+void showRadioTile(bmw::PluginApp* app) {
+    app->updateModel(kRadioTileModel, radioTileOn());
+    g_radioTileShown = true;
+}
+bool onRadioTileToggle(void* /*app*/, const bmw::Parcel& /*args*/) {
+    toggleFlagFile(kRadioTileFlag, "Show iDrive radio in Android Auto (DAB and FM in the media tile, channel 18; read by "
+                                   "nbt-aad at start; NBT_RADIO_TILE in nbt-aad.env wins either way)");
+    if (g_runApp) showRadioTile(g_runApp);
+    return true;
+}
+
 bool g_touchpadShown = false;
 void showTouchpad(bmw::PluginApp* app) {
     app->updateModel(kTouchpadModel, nbt::flagSet(kTouchpadFlag));
@@ -2659,6 +3099,7 @@ void statusRunBody(bmw::PluginApp* app) {
     if (!g_gestureMuteShown) showGestureMute(app);
     if (!g_navPromptOwnShown) showNavPromptOwn(app);
     if (!g_browserEntShown) showBrowserEnt(app);
+    if (!g_radioTileShown) showRadioTile(app);
     if (!g_touchpadShown) showTouchpad(app);
     if (!g_noLogShown) showNoLog(app);
     if (!g_autostartShown) showAutostart(app);
@@ -2676,6 +3117,7 @@ void statusRunBody(bmw::PluginApp* app) {
     if (!g_speechBtShown) showSpeechBt(app);
     if (!g_hudCyrillicShown) showHudCyrillic(app);
     servicePfOps(app);
+    serviceIreboot();
     if (!g_stopPid) recoverScreenIfUnclean();            // killed / crashed outside Force Stop
     serviceStop();
     serviceAutostart();
@@ -2850,7 +3292,7 @@ const char* const kSettingsFlags[] = {
     kAutostartFlag, nbt::usblog::kFlagName, kMenuIdriveFlag, kDriveModeFlag, kKombiNavFlag, kAnyDistFlag, kNoLogFlag,
     kSpeechBtFlag, kWarnFlag, kUsbAaFlag, kPhoneGpsFlag, kWfdOnlyFlag, kNativeAudioFlag, kLciMediaFlag, kCpCompatFlag,
     nbt::kHudAsciiFlagName,   // the 6WA HUD reads it at start: leaving Settings restarts nbt-aad so the change applies
-    kKombiMediaFlag, kGestureMuteFlag, kNavPromptMixFlag, kBrowserEntFlag,
+    kKombiMediaFlag, kGestureMuteFlag, kNavPromptMixFlag, kBrowserEntFlag, kRadioTileFlag,
     kTouchpadFlag,   // read live, no restart needed: listed so every control behaves the same
 };
 // Every Settings control restarts nbt-aad on the way out when it changed: the flag files above, plus three choices
@@ -3061,6 +3503,7 @@ bool appOnInit(bmw::PluginApp* self) {
     addAction(self, 412, &onCluster6wa);
     addAction(self, 413, &onCluster6wb);
     addAction(self, 415, &onCluster6waF15);
+    addAction(self, 482, &onCluster6waF30);
     addAction(self, 421, &onVehiclePick<0>); addAction(self, 422, &onVehiclePick<1>);
     addAction(self, 423, &onVehiclePick<2>); addAction(self, 424, &onVehiclePick<3>);
     addAction(self, 425, &onVehiclePick<4>);
@@ -3080,11 +3523,13 @@ bool appOnInit(bmw::PluginApp* self) {
     addAction(self, kActGestureMute, &onGestureMuteToggle);
     addAction(self, kActNavPromptOwn, &onNavPromptOwnToggle);
     addAction(self, kActBrowserEnt, &onBrowserEntToggle);
+    addAction(self, kActRadioTile, &onRadioTileToggle);
     addAction(self, kActTouchpad, &onTouchpadToggle);
     addAction(self, kActNoLog, &onNoLogToggle);
     addAction(self, kActSpeechBt, &onSpeechBtToggle);
     addAction(self, kActPfInstall, &onPfInstallRow);
     addAction(self, kActPfCheck, &onPfCheckRow);
+    addAction(self, kActIreboot, &onIrebootRow);
     addAction(self, kActPfUninstall, &onPfUninstallRow);
     addAction(self,248,&onFavouriteBarToggle);
     addAction(self,426,&onHudCyrillicToggle);

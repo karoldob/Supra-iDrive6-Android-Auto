@@ -58,6 +58,7 @@ SRCS = src/main.cpp \
        src/car/geoid.cpp \
        src/car/gps.cpp \
        src/car/vehicle.cpp \
+       src/radio/radio_tap.cpp \
        src/sdr_builder.cpp \
        src/crash_handler.cpp \
        src/cluster/j29_client.cpp \
@@ -70,6 +71,9 @@ SRCS = src/main.cpp \
        src/gesture_sniff.cpp \
        src/volume_osd.cpp \
        src/volume_pill.cpp \
+       src/usb_offer_osd.cpp \
+       src/usb_offer_pill.cpp \
+       src/screenshot.cpp \
        src/compat_stdcxx.cpp
 
 # C sources: the vendored speexdsp resampler (third_party/speexdsp, BSD-3), built through src/audio/speex.c.
@@ -116,7 +120,7 @@ RHMI_LIBS = $(wildcard $(RHMI_LIBDIR)/libAppFramework.A.so $(RHMI_LIBDIR)/libCor
 .PHONY: rhmiapp
 rhmiapp: rhmiapp/libNbtAad.so
 
-rhmiapp/libNbtAad.so: rhmiapp/nbt_aad_app.cpp rhmiapp/overlay_watch.hpp src/favourite_colour.hpp src/favourite_picker.hpp
+rhmiapp/libNbtAad.so: rhmiapp/nbt_aad_app.cpp rhmiapp/overlay_watch.hpp rhmiapp/cds_parse.hpp src/radio/cds_tuner.hpp src/favourite_colour.hpp src/favourite_picker.hpp
 	@echo [BUILD] PluginApp $@
 	$(PLUGIN_CXX) $(PLUGIN_CXXFLAGS) -shared -Wl,-soname,libNbtAad.so -o $@ rhmiapp/nbt_aad_app.cpp $(RHMI_LIBS) -Wl,--allow-shlib-undefined -lang-c++
 	@echo [DONE] Built $@ - install with NbtAad.manifest, NbtAad.xml, NbtAad_ALL_*.zip into Plugins/NbtAad

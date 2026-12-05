@@ -33,4 +33,18 @@ auto = next(c for c in vehicle.iter('radiobutton') if c.get('text') == 'Auto')
 assert cyrillic.get('action') != auto.get('action'), 'Cyrillic and manufacturer Auto share an action'
 assert handlers[cyrillic.get('action')] == 'onHudCyrillicToggle'
 assert handlers[auto.get('action')] == 'onVehiclePick<0>'
+# The radio tile checkbox is opt-in: it must exist on the Settings page, be wired to its own handler and restart
+# nbt-aad on the way out like every other Settings control.
+radio = next(c for c in main.iter('checkbox') if c.get('text') == 'Show iDrive radio in Android Auto')
+assert handlers[radio.get('action')] == 'onRadioTileToggle'
+settings = next(s for s in main.find('hmiStates') if s.get('id') == '14')
+assert radio in list(settings.iter('checkbox')), 'radio tile checkbox is not on the Settings page'
+assert 'kRadioTileFlag' in source.split('kSettingsFlags[] = {', 1)[1].split('};', 1)[0], \
+    'the radio tile flag is not in kSettingsFlags: leaving Settings would not restart nbt-aad'
+pad = next(c for c in settings.iter('checkbox') if c.get('text') == 'iDrive touchpad (i3, beta)')
+assert handlers[pad.get('action')] == 'onTouchpadToggle'
+for attr in ('id', 'model', 'textModel'):
+    assert sum(el.get('id') == pad.get(attr) for el in main.iter()) == 1, ('touchpad ID collision', attr)
+label = next(el for el in main.iter('textIdModel') if el.get('id') == pad.get('textModel'))
+assert sum(el.get('textId') == label.get('textId') for el in main.iter('textIdModel')) == 1, 'touchpad text ID collision'
 print('test_rhmi_actions: all passed')
